@@ -130,7 +130,7 @@
          (vlr-command-reactor nil '((:vlr-commandEnded . _UB:CmdEnd))))
 )
 
-(defun c:USTREFEDIT (/ sel refs hedef ad bp M tmp res pf)
+(defun c:EDITNESTEDBLOCK (/ sel refs hedef ad bp M tmp res pf)
   (cond
     ((/= "" (getvar "REFEDITNAME"))
      (princ "\nZaten acik bir REFEDIT oturumu var. Once REFCLOSE ile kapatin.")
