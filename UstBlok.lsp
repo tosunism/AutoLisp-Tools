@@ -225,7 +225,7 @@
           (if (and yol (/= yol "")) (strcat "  (" yol ")") ""))
 )
 
-(defun c:USTXREF (/ sel refs xrefs zincir)
+(defun c:UXREF (/ sel refs xrefs zincir)
   (if (setq sel (nentsel "\nXref icindeki nesneyi secin: "))
     (progn
       (setq refs  (_UB:Refs sel)                               ; icten disa
