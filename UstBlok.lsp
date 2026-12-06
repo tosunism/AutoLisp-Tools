@@ -3,6 +3,8 @@
 ;;; Tiklanan nesnenin ait oldugu blogun bir ust blogunun adini yazdirir.
 ;;; Ornek hiyerarsi: A > B > C > (cizgi)
 ;;;   Cizgiye tiklanirsa -> Nesnenin blogu: C , Ust blok: B
+;;; Komut: UBLAYER  - USTBLOK gibi, ek olarak nesnenin ve bloklarin katmanlari
+;;; Komut: UXLAYER  - UXREF gibi, ek olarak nesnenin ve xref/bloklarin katmanlari
 
 (vl-load-com)
 
@@ -30,27 +32,59 @@
   refs
 )
 
-(defun c:USTBLOK (/ sel refs zincir)
+;; --- katman yardimcilari ---
+(defun _UB:Katman (e) (cdr (assoc 8 (entget e))))
+
+;; "0" katmanindaki nesne, icinde oldugu INSERT'in katmaninda gorunur.
+;; "0" olmayan ilk katmana kadar disa dogru cikar.
+(defun _UB:EtkinKatman (ent refs / lay)
+  (setq lay (_UB:Katman ent))
+  (while (and (= lay "0") refs)
+    (setq lay  (_UB:Katman (car refs))
+          refs (cdr refs))
+  )
+  lay
+)
+
+;; katmanli ise INSERT'in katmanini ek metin olarak dondurur
+(defun _UB:KatmanEki (ins katmanli)
+  (if katmanli (strcat "  {katman: " (_UB:Katman ins) "}") "")
+)
+
+;; Secilen nesnenin kendi katmani ve (farkliysa) gorundugu katman
+(defun _UB:NesneKatmaniYaz (ent refs / lay etkin)
+  (setq lay   (_UB:Katman ent)
+        etkin (_UB:EtkinKatman ent refs))
+  (princ (strcat "\nNesne katmani  : " lay))
+  (if (/= lay etkin)
+    (princ (strcat "\nEtkin katman   : " etkin "  (\"0\" katmani ustten miras)"))
+  )
+)
+
+;; USTBLOK ve UBLAYER ortak govdesi
+(defun _UB:UstBlok (katmanli / sel refs zincir yaz)
   (if (setq sel (nentsel "\nNesne secin: "))
     (progn
       (setq refs (_UB:Refs sel))
+      (defun yaz (r) (strcat (_UB:BlokAdi r) (_UB:KatmanEki r katmanli)))
+      (if katmanli (_UB:NesneKatmaniYaz (car sel) refs))
       (cond
         ((null refs)
          (princ "\nSecilen nesne bir blok icinde degil.")
         )
         ((= 1 (length refs))
-         (princ (strcat "\nNesnenin blogu : " (_UB:BlokAdi (car refs))
+         (princ (strcat "\nNesnenin blogu : " (yaz (car refs))
                         "\nUst blok yok (blok dogrudan cizimde)."))
         )
         (t
-         (princ (strcat "\nNesnenin blogu : " (_UB:BlokAdi (car refs))
-                        "\nUst blok       : " (_UB:BlokAdi (cadr refs))))
+         (princ (strcat "\nNesnenin blogu : " (yaz (car refs))
+                        "\nUst blok       : " (yaz (cadr refs))))
         )
       )
       ;; Tum hiyerarsiyi disten ice dogru goster
       (if refs
         (progn
-          (setq zincir (mapcar '_UB:BlokAdi (reverse refs)))
+          (setq zincir (mapcar 'yaz (reverse refs)))
           (princ "\nHiyerarsi      : ")
           (princ (car zincir))
           (foreach n (cdr zincir) (princ (strcat " > " n)))
@@ -61,6 +95,12 @@
   )
   (princ)
 )
+
+;; Komut: USTBLOK
+(defun c:USTBLOK () (_UB:UstBlok nil))
+
+;; Komut: UBLAYER - USTBLOK + katman bilgisi
+(defun c:UBLAYER () (_UB:UstBlok t))
 
 ;;; ------------------------------------------------------------------
 ;;; Komut: USTREFEDIT
@@ -225,24 +265,29 @@
           (if (and yol (/= yol "")) (strcat "  (" yol ")") ""))
 )
 
-(defun c:UXREF (/ sel refs xrefs zincir)
+;; UXREF ve UXLAYER ortak govdesi
+(defun _UB:Xref (katmanli / sel refs xrefs zincir bilgi)
   (if (setq sel (nentsel "\nXref icindeki nesneyi secin: "))
     (progn
       (setq refs  (_UB:Refs sel)                               ; icten disa
             xrefs (vl-remove-if-not '_UB:XrefMi refs))          ; sadece xref'ler
+      (defun bilgi (r) (strcat (_UB:XrefBilgi r) (_UB:KatmanEki r katmanli)))
+      (if katmanli (_UB:NesneKatmaniYaz (car sel) refs))
       (cond
         ((null xrefs)
          (princ "\nSecilen nesne bir xref icinde degil.")
         )
         (t
-         (princ (strcat "\nNesnenin xref'i : " (_UB:XrefBilgi (car xrefs))))
+         (princ (strcat "\nNesnenin xref'i : " (bilgi (car xrefs))))
          (if (cdr xrefs)
-           (princ (strcat "\nUst xref        : " (_UB:XrefBilgi (cadr xrefs))
-                          "\nAna xref        : " (_UB:XrefBilgi (last xrefs))))
+           (princ (strcat "\nUst xref        : " (bilgi (cadr xrefs))
+                          "\nAna xref        : " (bilgi (last xrefs))))
            (princ "\nUst xref yok (xref dogrudan cizime eklenmis).")
          )
          ;; Xref zinciri (disten ice)
-         (setq zincir (mapcar '(lambda (r) (_UB:KisaAd (cdr (assoc 2 (entget r)))))
+         (setq zincir (mapcar '(lambda (r)
+                                 (strcat (_UB:KisaAd (cdr (assoc 2 (entget r))))
+                                         (_UB:KatmanEki r katmanli)))
                               (reverse xrefs)))
          (princ "\nXref zinciri    : ")
          (princ (car zincir))
@@ -251,9 +296,11 @@
          (princ "\nHiyerarsi       : ")
          (setq zincir
                 (mapcar '(lambda (r)
-                           (if (_UB:XrefMi r)
-                             (strcat (_UB:KisaAd (cdr (assoc 2 (entget r)))) " [xref]")
-                             (_UB:KisaAd (_UB:BlokAdi r))))
+                           (strcat
+                             (if (_UB:XrefMi r)
+                               (strcat (_UB:KisaAd (cdr (assoc 2 (entget r)))) " [xref]")
+                               (_UB:KisaAd (_UB:BlokAdi r)))
+                             (_UB:KatmanEki r katmanli)))
                         (reverse refs)))
          (princ (car zincir))
          (foreach n (cdr zincir) (princ (strcat " > " n)))
@@ -265,5 +312,11 @@
   (princ)
 )
 
-(princ "\nUstBlok yuklendi. Komutlar: USTBLOK, USTREFEDIT, USTXREF")
+;; Komut: UXREF
+(defun c:UXREF () (_UB:Xref nil))
+
+;; Komut: UXLAYER - UXREF + katman bilgisi
+(defun c:UXLAYER () (_UB:Xref t))
+
+(princ "\nUstBlok yuklendi. Komutlar: USTBLOK, UBLAYER, EDITNESTEDBLOCK, UXREF, UXLAYER")
 (princ)

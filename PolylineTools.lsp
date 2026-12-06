@@ -721,13 +721,24 @@
 ;; so each Enter that finishes a mode updates them before DT restarts.
 ;; The polyline stays selected, so the next mode works on it directly.
 ;; Esc, or Enter at the polyline selection prompt, stops DT.
-(defun c:DT (/ mode)
-  (initget "+ - --")
-  (setq mode (getkword "\nSelect mode [+, -, --] <->: "))
+;; -> repeats ASgment (SegmentTools.lsp) until Enter, like the other modes.
+(defun c:DT (/ mode ss)
+  (initget "+ - * ->")
+  ;; no <default> text in the prompt; Enter (nil) still means "-"
+  (setq mode (getkword "\n[+/-/*/->]: "))
   (cond
     ((or (null mode) (= mode "-")) (pladd:run acSubtraction))
     ((= mode "+") (pladd:run acUnion))
-    ((= mode "--") (plv:run))
+    ((= mode "*") (plv:run))
+    ((= mode "->")
+     (setq ss (ssget "_I"))
+     ;; repeat until Enter: ERRNO 52 = Enter at a selection prompt (7 = miss)
+     (while (progn (setvar "ERRNO" 0)
+                   (c:ASgment)
+                   (/= (getvar "ERRNO") 52)))
+     ;; keep the polyline selected for the next mode
+     (if ss (sssetfirst nil ss))
+    )
   )
   (vla-SendCommand (vla-get-ActiveDocument (vlax-get-acad-object)) "DT ")
   (princ)

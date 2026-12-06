@@ -361,7 +361,7 @@
 ;;;;; segment extraction ;;;;;
 
 (defun getSegmentPoints ( sel / entName rawPick pick matrix obj objName bulge p1 p2
-          seg ed dir tmpHatch normal)
+          seg ed dir tmpHatch normal nrm cen rad ang a1 a2)
   (setq entName (car sel)
         rawPick (cadr sel)
         matrix (caddr sel))
@@ -392,6 +392,47 @@
       (setq p1 (car seg)
             p2 (cadr seg)
             bulge (caddr seg))
+    )
+    ((= objName "AcDbCircle")
+      (princ "\nCircle: half taken on the pick side")
+      (setq ed  (entget entName)
+            nrm (cdr (assoc 210 ed))
+            cen (cdr (assoc 10 ed))
+            rad (cdr (assoc 40 ed))
+            ;; pick angle in the circle's own plane
+            ang (angle '(0.0 0.0 0.0)
+                       (mapcar '- (trans pick 0 nrm) cen))
+            p1  (trans (polar cen (- ang (/ pi 2.0)) rad) nrm 0)
+            p2  (trans (polar cen (+ ang (/ pi 2.0)) rad) nrm 0)
+            bulge 1.0)                      ; CCW half circle
+      ;; Mirrored block: arc direction flips
+      (if (and matrix (MatrixMirroredP matrix))
+        (setq bulge -1.0)
+      )
+      ;; Non-world plane: pass the normal, same as hatch segments
+      (if (and (null matrix)
+               (or (> (abs (car nrm)) 1e-9) (> (abs (cadr nrm)) 1e-9)))
+        (setq normal nrm)
+      )
+    )
+    ((= objName "AcDbArc")
+      (princ "\nArc segment")
+      (setq ed  (entget entName)
+            nrm (cdr (assoc 210 ed))
+            cen (cdr (assoc 10 ed))
+            rad (cdr (assoc 40 ed))
+            a1  (cdr (assoc 50 ed))
+            a2  (cdr (assoc 51 ed))
+            p1  (trans (polar cen a1 rad) nrm 0)
+            p2  (trans (polar cen a2 rad) nrm 0)
+            bulge (hs:tan (/ (hs:nrm (- a2 a1)) 4.0)))   ; always CCW in OCS
+      (if (and matrix (MatrixMirroredP matrix))
+        (setq bulge (- bulge))
+      )
+      (if (and (null matrix)
+               (or (> (abs (car nrm)) 1e-9) (> (abs (cadr nrm)) 1e-9)))
+        (setq normal nrm)
+      )
     )
     ((= objName "AcDbHatch")
       (princ "\nHatch segment")
@@ -711,14 +752,16 @@ g (nth 0 r2) h (nth 1 r2) i (nth 2 r2))
       ;; Create reactor BEFORE starting OFFSET
       ;; ------------------------------------------------------
       (if *SgCopyOffsetReactor*
-        (vlr-command-reactor
-          *SgCopyOffsetReactor*
-        )
+        (vlr-remove *SgCopyOffsetReactor*)
       )
+      ;; Esc fires commandCancelled (not commandEnded), so hook all three
       (setq *SgCopyOffsetReactor*
         (vlr-command-reactor
           nil
-          '((:vlr-commandEnded . SgCopy-OffsetEnded)) ;'
+          '((:vlr-commandEnded     . SgCopy-OffsetEnded)
+            (:vlr-commandCancelled . SgCopy-OffsetCancelled)
+            (:vlr-commandFailed    . SgCopy-OffsetCancelled)
+           ) ;'
         )
       )
       ;; ------------------------------------------------------
@@ -728,6 +771,22 @@ g (nth 0 r2) h (nth 1 r2) i (nth 2 r2))
         doc
         "_.OFFSET\nT\n"
       )
+    )
+  )
+  (princ)
+)
+
+;; Esc / failure: end the session but keep the original object
+(defun SgCopy-OffsetCancelled (reactor params)
+  (if (= (strcase (car params)) "OFFSET")
+    (progn
+      (if *SgCopyOffsetReactor*
+        (progn
+          (vlr-remove *SgCopyOffsetReactor*)
+          (setq *SgCopyOffsetReactor* nil)
+        )
+      )
+      (setq joinedEnt nil)
     )
   )
   (princ)
@@ -746,7 +805,8 @@ g (nth 0 r2) h (nth 1 r2) i (nth 2 r2))
       )
       ;; Delete the original joined object
       (if (and joinedEnt
-               (entget joinedEnt))
+               (entget joinedEnt)
+               (not (vlax-erased-p (vlax-ename->vla-object joinedEnt))))
         (progn
           (entdel joinedEnt)
           (setq joinedEnt nil)
@@ -813,6 +873,176 @@ g (nth 0 r2) h (nth 1 r2) i (nth 2 r2))
 (defun c:CX ( )
   (XLOnSegment)
   (princ)
+)
+
+;;;;;; XCLIP boundary -> closed polyline ;;;;;;
+
+;; Pick any visible object of a clipped block / xref. The boundary is created as
+;; a closed LWPOLYLINE on the current layer. When several nesting levels are
+;; clipped, the outermost one is taken.
+(defun c:XCBoundaryCopy ( / sel ent chain sf found pts)
+  (if (setq sel (nentselp "\nSelect a clipped block or xref: "))
+    (progn
+      ;; Block references around the pick, innermost first
+      (setq ent   (car sel)
+            chain (cond ((cadddr sel))
+                        ;; nested pick returned as (ent pt matrix parents),
+                        ;; attributes as (ent pt): owner is the insert
+                        ((= (cdr (assoc 0 (entget ent))) "ATTRIB")
+                         (list (cdr (assoc 330 (entget ent)))))
+                  ))
+      (if (= (cdr (assoc 0 (entget ent))) "INSERT")
+        (setq chain (cons ent chain))
+      )
+      ;; The last hit is the outermost one. found = chain from that insert outwards
+      (while chain
+        (if (xc:filter (car chain))
+          (setq sf    (xc:filter (car chain))
+                found chain)
+        )
+        (setq chain (cdr chain))
+      )
+      (cond
+        ((null found) (princ "\nNo XCLIP boundary found on this object."))
+        ((null (setq pts (xc:boundary sf found)))
+         (princ "\nCould not read the XCLIP boundary."))
+        ((xc:make-pline pts) (princ "\nXCLIP boundary polyline created."))
+        (T (princ "\nCould not create the polyline."))
+      )
+    )
+    (princ "\nNothing selected.")
+  )
+  (princ)
+)
+
+;; SPATIAL_FILTER data of an INSERT, or nil when it is not clipped
+(defun xc:filter (ins / xd fd)
+  (if (and (setq xd (cdr (assoc 360 (member '(102 . "{ACAD_XDICTIONARY") (entget ins)))))
+           (setq fd (dictsearch xd "ACAD_FILTER")))
+    (dictsearch (cdr (assoc -1 fd)) "SPATIAL")
+  )
+)
+
+;; Original boundary of an inverted clip (clip space), or nil for a normal clip
+(defun xc:inverted (sf / xd xrec lst pts)
+  (if (and (setq xd (cdr (assoc 360 (member '(102 . "{ACAD_XDICTIONARY") sf))))
+           (setq xrec (dictsearch xd "ACAD_XREC_ROUNDTRIP"))
+           (setq lst (member '(102 . "ACAD_INVERTEDCLIP_ROUNDTRIP") xrec)))
+    (progn
+      ;; Points up to the next section marker
+      (setq lst (cdr lst))
+      (while (and lst (= (car (car lst)) 10))
+        (setq pts (cons (list (cadr (car lst)) (caddr (car lst)) 0.0) pts)
+              lst (cdr lst))
+      )
+      (reverse pts)
+    )
+  )
+)
+
+;; Boundary of filter sf in current WCS. chain = clipped insert and its parents
+(defun xc:boundary (sf chain / pts p1 p2 vals inv clip)
+  (foreach x sf
+    (cond ((= (car x) 10) (setq pts (cons (list (cadr x) (caddr x) 0.0) pts)))
+          ((= (car x) 40) (setq vals (cons (cdr x) vals)))
+    )
+  )
+  ;; Inverted clip: the filter points may include the outer rectangle, the
+  ;; boundary as the user made it is kept in a roundtrip xrecord
+  (setq pts (cond ((xc:inverted sf)) ((reverse pts))))
+  ;; Two points = opposite corners of a rectangle (in clip space)
+  (if (= (length pts) 2)
+    (setq p1  (car pts)
+          p2  (cadr pts)
+          pts (list p1
+                    (list (car p2) (cadr p1) 0.0)
+                    p2
+                    (list (car p1) (cadr p2) 0.0)))
+  )
+  ;; The last 24 values of group 40 are two 4x3 matrices, row by row
+  ;; (an optional front clip distance comes before them). vals is reversed.
+  (if (and (> (length pts) 2) (>= (length vals) 24))
+    (progn
+      (setq clip (xc:matrix vals)       ; WCS at clip time -> clip space
+            inv  (xc:matrix (repeat 12 (setq vals (cdr vals))))) ; WCS at clip time -> block
+      (setq pts
+        (mapcar
+          '(lambda (p)
+             (if (setq p (MatrixInverseTransformPoint p clip))
+               (progn
+                 (setq p (MatrixTransformPoint p inv))
+                 (foreach ins chain (setq p (xc:block->parent p ins)))
+                 p
+               )
+             )
+           )
+          pts
+        )
+      )
+      (if (not (member nil pts)) pts)
+    )
+  )
+)
+
+;; First 12 items of a reversed value list -> matrix as three rows of 4
+(defun xc:matrix (rvals / v i)
+  (setq i 0)
+  (repeat 12
+    (setq v (cons (nth i rvals) v)
+          i (1+ i))
+  )
+  (list (list (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v))
+        (list (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v))
+        (list (nth 8 v) (nth 9 v) (nth 10 v) (nth 11 v)))
+)
+
+;; Block definition point -> coordinates of the space holding the insert
+(defun xc:block->parent (p ins / ed nrm base org ang x y z)
+  (setq ed   (entget ins)
+        nrm  (cdr (assoc 210 ed))
+        org  (cdr (assoc 10 ed))        ; OCS
+        ang  (cdr (assoc 50 ed))
+        base (cdr (assoc 10 (tblsearch "BLOCK" (cdr (assoc 2 ed)))))
+        x    (* (- (car p) (car base)) (cdr (assoc 41 ed)))
+        y    (* (- (cadr p) (cadr base)) (cdr (assoc 42 ed)))
+        z    (* (- (caddr p) (caddr base)) (cdr (assoc 43 ed))))
+  (trans (list (+ (car org) (- (* x (cos ang)) (* y (sin ang))))
+               (+ (cadr org) (* x (sin ang)) (* y (cos ang)))
+               (+ (caddr org) z))
+         nrm 0)
+)
+
+;; Closed LWPOLYLINE through coplanar WCS points
+(defun xc:make-pline (pts / p0 nrm a u v ocs)
+  ;; Plane normal by Newell's method (works for concave boundaries too)
+  (setq nrm '(0.0 0.0 0.0)
+        p0  (car pts)
+        a   (last pts))
+  (foreach b pts
+    (setq u   (mapcar '- a p0)
+          v   (mapcar '- b p0)
+          nrm (mapcar '+ nrm (hs:cross u v))
+          a   b)
+  )
+  (if (setq nrm (hs:unit nrm))
+    (progn
+      (if (< (caddr nrm) 0.0) (setq nrm (mapcar '- nrm)))
+      (setq ocs (mapcar '(lambda (p) (trans p 0 nrm)) pts))
+      ;; Drop a repeated closing point
+      (if (equal (hs:2d (car ocs)) (hs:2d (last ocs)) 1e-8)
+        (setq ocs (reverse (cdr (reverse ocs))))
+      )
+      (entmakex
+        (append
+          (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") '(100 . "AcDbPolyline")
+                (cons 90 (length ocs)) '(70 . 1)
+                (cons 38 (caddr (car ocs))))
+          (mapcar '(lambda (p) (list 10 (car p) (cadr p))) ocs)
+          (list (cons 210 nrm))
+        )
+      )
+    )
+  )
 )
 
 

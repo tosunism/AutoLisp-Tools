@@ -138,7 +138,7 @@
 (setq AtNamToCp nil)  ; attribute name to copy e.g. area attribute
 (setq CpAttBlockName nil)  ; name of the block that contains the attributes
 
-(defun c:CopyAttributeContents ( / attEnt attLst bkSet tBkNam fld i)
+(defun c:CCA ( / attEnt attLst bkSet tBkNam fld i) ;c:CopyAttributeContents 
   (setq attLst (getEntList))
   (if attLst
     (progn
